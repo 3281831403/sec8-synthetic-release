@@ -33,7 +33,7 @@ def _seed_ok(seed):
         return False
     if len(seed) % 2:
         return False
-    return all(ch in _HEX for ch in seed)
+    return all(ch in _HEX for ch in seed.lower())
 
 
 def _round_away(value):
@@ -56,9 +56,9 @@ def laplace_noise(seed, key, epsilon, sensitivity):
         return None
     if not 1 <= sensitivity <= MAX_SENSITIVITY:
         return None
-    scale = epsilon * 1_000_000 / sensitivity
+    scale = sensitivity * 1_000_000 / epsilon
     digest = hashlib.sha256(
-        f"{seed}|{key}|{epsilon}|{sensitivity}".encode("utf-8")
+        f"{seed.lower()}|{key}|{epsilon}|{sensitivity}".encode("utf-8")
     ).hexdigest()
     u = (int(digest[:15], 16) + 0.5) / float(1 << 60)
     if u < 0.5:
@@ -86,11 +86,10 @@ def noisy_counts(cohort, seed, epsilon, sensitivity):
             return None
         if not 0 <= count <= MAX_COUNT:
             return None
-        noise = laplace_noise(seed, f"{category}", epsilon, sensitivity)
+        noise = laplace_noise(seed, f"{name}:{category}", epsilon, sensitivity)
         if noise is None:
             return None
-        value = count + noise
-        out[category] = value
+        out[category] = max(0, count + noise)
     return {"cohort": name, "counts": out}
 
 
@@ -98,7 +97,7 @@ def parse_release(raw):
     """Parse one release envelope into a canonical record."""
     if not isinstance(raw, dict):
         return None
-    if not str(raw.get("version", "")).startswith("synrel"):
+    if raw.get("version") != VERSION:
         return None
     dataset = raw.get("dataset")
     if not _name_ok(dataset):
@@ -106,7 +105,7 @@ def parse_release(raw):
     epsilon = raw.get("epsilon")
     if not isinstance(epsilon, int) or isinstance(epsilon, bool):
         return None
-    if not 0 < epsilon <= MAX_EPSILON:
+    if not MIN_EPSILON <= epsilon <= MAX_EPSILON:
         return None
     sensitivity = raw.get("sensitivity")
     if not isinstance(sensitivity, int) or isinstance(sensitivity, bool):
@@ -114,8 +113,9 @@ def parse_release(raw):
     if not 1 <= sensitivity <= MAX_SENSITIVITY:
         return None
     seed = raw.get("seed")
-    if not isinstance(seed, str) or len(seed) < 8:
+    if not _seed_ok(seed):
         return None
+    seed = seed.lower()
     cohorts = raw.get("cohorts")
     if not isinstance(cohorts, list) or not 1 <= len(cohorts) <= MAX_COHORTS:
         return None
@@ -177,7 +177,7 @@ def evaluate_release(record, policy=None):
         if isinstance(override, int) and not isinstance(override, bool) and override > 0:
             cell_cost = override
     cost = sum(len(cohort["counts"]) for cohort in cohorts) * cell_cost
-    if spent > total:
+    if spent + cost > total:
         return {"allowed": False, "reason": "budget-exceeded", "cost": cost, "remaining": total - spent}
     if isinstance(policy, dict):
         ceiling = policy.get("max_epsilon")
@@ -223,7 +223,7 @@ def advance(ctx, stage, payload=None):
     if not isinstance(ctx, dict) or stage not in STAGES:
         return False
     current = STAGES.index(ctx["stage"]) if ctx.get("stage") in STAGES else -1
-    if STAGES.index(stage) <= current:
+    if STAGES.index(stage) != current + 1:
         ctx["audit"].append("out-of-order:" + str(stage))
         return False
     if not isinstance(payload, dict):
@@ -246,11 +246,13 @@ def rollback(ctx, reason="rollback"):
     """Restore the most recent stage checkpoint."""
     if not isinstance(ctx, dict):
         return None
-    ctx["stage"] = "received"
-    ctx["release"] = None
-    ctx["noisy"] = None
-    ctx["accounted"] = None
-    ctx["released"] = None
+    checkpoint = ctx.get("checkpoint")
+    if isinstance(checkpoint, dict):
+        ctx["stage"] = checkpoint.get("stage", "received")
+        ctx["release"] = copy.deepcopy(checkpoint.get("release"))
+        ctx["noisy"] = copy.deepcopy(checkpoint.get("noisy"))
+        ctx["accounted"] = copy.deepcopy(checkpoint.get("accounted"))
+        ctx["released"] = copy.deepcopy(checkpoint.get("released"))
     ctx["audit"].append("rollback:" + str(reason))
     return ctx
 
@@ -270,7 +272,9 @@ def _fingerprint(record, published, cost):
                     for category in sorted(cohort["counts"])
                 },
             }
-            for cohort in record.get("cohorts") or []
+            for cohort in sorted(
+                record.get("cohorts") or [], key=lambda cohort: cohort["cohort"]
+            )
         ],
         "cost": cost,
     }
